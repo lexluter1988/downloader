@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import shutil
 import sys
 from pathlib import Path
 from urllib.parse import urlparse
@@ -18,9 +19,75 @@ def is_instagram_url(url: str) -> bool:
         return False
 
 
+def is_youtube_url(url: str) -> bool:
+    try:
+        host = (urlparse(url).hostname or "").lower()
+        return (
+            host.endswith("youtube.com")
+            or host.endswith("youtu.be")
+            or host.endswith("youtube-nocookie.com")
+        )
+    except Exception:
+        return False
+
+
+def is_supported_url(url: str) -> bool:
+    return is_instagram_url(url) or is_youtube_url(url)
+
+
 def normalize_url(url: str) -> str:
     # Keep the URL mostly intact; just trim spaces
     return url.strip()
+
+
+def format_bytes(value: int | float | None) -> str:
+    if value in (None, 0):
+        return "?"
+
+    size = float(value)
+    units = ["B", "KiB", "MiB", "GiB", "TiB"]
+
+    for unit in units:
+        if size < 1024 or unit == units[-1]:
+            return f"{size:.1f}{unit}"
+        size /= 1024
+
+    return f"{size:.1f}TiB"
+
+
+def render_progress_bar(percent: float, width: int = 24) -> str:
+    bounded = max(0.0, min(percent, 100.0))
+    filled = int(width * bounded / 100)
+    return "#" * filled + "-" * (width - filled)
+
+
+def make_progress_hook() -> callable:
+    terminal_width = shutil.get_terminal_size(fallback=(100, 20)).columns
+
+    def progress_hook(status: dict) -> None:
+        state = status.get("status")
+
+        if state == "downloading":
+            downloaded = status.get("downloaded_bytes", 0)
+            total = status.get("total_bytes") or status.get("total_bytes_estimate")
+            speed = status.get("speed")
+            eta = status.get("eta")
+
+            percent = (downloaded / total * 100) if total else 0.0
+            bar = render_progress_bar(percent)
+            total_text = format_bytes(total)
+            speed_text = format_bytes(speed)
+            eta_text = f"{int(eta)}s" if eta is not None else "?"
+            line = (
+                f"\r[{bar}] {percent:5.1f}% "
+                f"{format_bytes(downloaded)}/{total_text} "
+                f"at {speed_text}/s ETA {eta_text}"
+            )
+            print(line[: max(terminal_width - 1, 20)], end="", file=sys.stderr, flush=True)
+        elif state == "finished":
+            print(file=sys.stderr)
+
+    return progress_hook
 
 
 def build_ydl_opts(out_dir: Path, max_quality: bool) -> dict:
@@ -33,10 +100,11 @@ def build_ydl_opts(out_dir: Path, max_quality: bool) -> dict:
         "merge_output_format": "mp4",
         "outtmpl": str(out_dir / "%(title)s [%(id)s].%(ext)s"),
         "noplaylist": True,
-        "quiet": False,
+        "quiet": True,
         "no_warnings": False,
         "restrictfilenames": False,
         "windowsfilenames": True,
+        "progress_hooks": [make_progress_hook()],
     }
 
 
@@ -70,12 +138,12 @@ def download_url(url: str, out_dir: Path, max_quality: bool) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="Download Instagram reels/posts locally using yt-dlp"
+        description="Download Instagram or YouTube videos locally using yt-dlp"
     )
     parser.add_argument(
         "urls",
         nargs="+",
-        help="Instagram Reel/Post URL(s)",
+        help="Instagram or YouTube URL(s)",
     )
     parser.add_argument(
         "-o",
@@ -97,8 +165,11 @@ def main() -> int:
     for raw_url in args.urls:
         url = normalize_url(raw_url)
 
-        if not is_instagram_url(url):
-            print(f"Skipped (not an Instagram URL): {url}", file=sys.stderr)
+        if not is_supported_url(url):
+            print(
+                f"Skipped (unsupported URL, expected Instagram or YouTube): {url}",
+                file=sys.stderr,
+            )
             exit_code = 1
             continue
 
